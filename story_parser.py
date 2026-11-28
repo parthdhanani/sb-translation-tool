@@ -31,6 +31,7 @@ Key schema facts (stable across Storyline versions):
   dragDropIntr   → marker that identifies DnD slides.
 """
 
+import html
 import re
 import zipfile
 from pathlib import Path
@@ -64,16 +65,25 @@ def _check_zip_size(z: zipfile.ZipFile) -> None:
         raise ValueError('The .story file expands to an unreasonable size and was rejected.')
 
 
+_XML_ILLEGAL = re.compile(r'[\x00-\x08\x0e-\x1f]')
+
+
 def _plain_text(raw: str) -> str:
-    """Collapse a raw <plain> value to a single display string.
-    Normalises all whitespace runs to a single space so the result matches
-    the typeName attribute value (which stores text without extra whitespace)."""
-    return re.sub(r'\s+', ' ', raw).strip()
+    """Turn a raw XML value into a single display string: entities decoded and
+    all whitespace runs collapsed to one space, so <plain> and typeName values
+    of the same text compare equal."""
+    return re.sub(r'\s+', ' ', html.unescape(raw)).strip()
+
+
+def _xml_clean(text: str) -> str:
+    """Drop characters XML cannot hold. PowerPoint soft returns (\\x0b) and form
+    feeds become line breaks."""
+    return _XML_ILLEGAL.sub('', text.replace('\x0b', '\n').replace('\x0c', '\n'))
 
 
 def _xml_attr_encode(text: str) -> str:
     """Encode text for use as an XML attribute value (double-quote delimited)."""
-    return (text.replace('&', '&amp;')
+    return (_xml_clean(text).replace('&', '&amp;')
                 .replace('<', '&lt;')
                 .replace('>', '&gt;')
                 .replace('"', '&quot;')
@@ -83,9 +93,16 @@ def _xml_attr_encode(text: str) -> str:
 
 def _xml_text_encode(text: str) -> str:
     """Encode text for XML text node content (& < > must be escaped)."""
-    return (text.replace('&', '&amp;')
+    return (_xml_clean(text).replace('&', '&amp;')
                 .replace('<', '&lt;')
                 .replace('>', '&gt;'))
+
+
+def _rich_attr_encode(text: str) -> str:
+    """Encode text for a Span Text="..." inside a <text> element. That rich text
+    is an XML document stored as escaped text, so it needs both layers: once for
+    the inner attribute, once more for the outer text node."""
+    return _xml_text_encode(_xml_attr_encode(text))
 
 
 def _find_pic_end(xml: str, start: int) -> int:
@@ -121,7 +138,7 @@ def _update_tag_typename_at(xml: str, before_pos: int, new_text: str) -> str:
     old_tag = xml[last.start():last.end()]
     if 'typeName="' not in old_tag:
         return xml
-    new_tag = re.sub(r'\btypeName="[^"]*"', f'typeName="{new_enc}"', old_tag, count=1)
+    new_tag = re.sub(r'\btypeName="[^"]*"', lambda _: f'typeName="{new_enc}"', old_tag, count=1)
     return xml[:last.start()] + new_tag + xml[last.end():]
 
 
@@ -138,7 +155,7 @@ def _rewrite_text_blocks(text_content: str, new_text: str) -> str:
     This preserves FontFamily, FontSize, color, and all other Style attributes
     exactly as authored — only the text content changes.
     """
-    new_enc = _xml_attr_encode(new_text)
+    new_enc = _rich_attr_encode(new_text)
     first_block = [False]
 
     def _sub_block(m):
@@ -180,7 +197,7 @@ def _rewrite_option_block(block: str, new_text: str) -> str:
     block = re.sub(r'typeName="([^"]*)"', _repl_typename, block)
 
     # 2. Update <plain> tags (XML-encode to keep document well-formed)
-    block = _PLAIN.sub(f'<plain>{new_plain_enc}</plain>', block)
+    block = _PLAIN.sub(lambda _: f'<plain>{new_plain_enc}</plain>', block)
 
     # 3. Update rich-text: process each <text> element independently
     def _update_text_elem(m):
@@ -188,6 +205,39 @@ def _rewrite_option_block(block: str, new_text: str) -> str:
     block = re.sub(r'<text>(.*?)</text>', _update_text_elem, block, flags=re.DOTALL)
 
     return block
+
+
+def _rewrite_duplicates(xml: str, replacements: dict, skip: list) -> str:
+    """Translate other text boxes that repeat an option's old text exactly (an
+    extra copy of an answer that is not tagged opN), so no source-language copy
+    is left behind. *skip* holds the (start, end) ranges of the option blocks,
+    which are rewritten separately."""
+    def outside(pos):
+        return not any(s <= pos < e for s, e in skip)
+
+    edits = []
+    texts = list(re.finditer(r'<text>(.*?)</text>', xml, re.DOTALL))
+    previous_end = 0
+    for pm in _PLAIN.finditer(xml):
+        new = replacements.get(_plain_text(pm.group(1)))
+        if new is not None and outside(pm.start()):
+            edits.append((pm.start(), pm.end(), f'<plain>{_xml_text_encode(new)}</plain>'))
+            # the rich-text twin sits between the previous <plain> and this one
+            twins = [t for t in texts
+                     if t.start() >= previous_end and t.end() <= pm.start() and t.group(1).strip()]
+            if twins:
+                t = twins[-1]
+                edits.append((t.start(), t.end(),
+                              f'<text>{_rewrite_text_blocks(t.group(1), new)}</text>'))
+        previous_end = pm.end()
+    for m in re.finditer(r'typeName="([^"]*)"', xml):
+        new = replacements.get(_plain_text(m.group(1)))
+        if new is not None and outside(m.start()):
+            edits.append((m.start(), m.end(), f'typeName="{_xml_attr_encode(new)}"'))
+
+    for start, end, value in sorted(edits, reverse=True):
+        xml = xml[:start] + value + xml[end:]
+    return xml
 
 
 # ── slide-level parsing ──────────────────────────────────────────────────────
@@ -353,7 +403,7 @@ def get_story_questions(story_path: str) -> list:
             with z.open('story/story.xml') as f:
                 s = f.read().decode('utf-8', errors='replace')
             for m in _SLIDE_TITLE.finditer(s):
-                title_map[m.group(1).lower()] = m.group(2)
+                title_map[m.group(1).lower()] = html.unescape(m.group(2))
 
         slide_files = sorted(
             n for n in names
@@ -439,10 +489,22 @@ def _apply_to_slide(xml: str, pptx_q: dict) -> tuple[str, int]:
     if not op_blocks:
         return xml, 0
 
+    # ── extra copies of option text ──────────────────────────────────────────
+    wanted = {}   # old option text -> set of new texts
+    for i, (_, _, start, end) in enumerate(op_blocks[:len(pptx_opts)]):
+        old = next((t for t in (_plain_text(m.group(1)) for m in _PLAIN.finditer(xml[start:end])) if t), '')
+        if old and not re.match(r'^op\d+$', old, re.IGNORECASE):
+            wanted.setdefault(old, set()).add(pptx_opts[i])
+    # Two options with the same old text but different translations are ambiguous.
+    replacements = {old: next(iter(new)) for old, new in wanted.items() if len(new) == 1}
+    if replacements:
+        xml = _rewrite_duplicates(xml, replacements, [(s, e) for _, _, s, e in op_blocks])
+        op_blocks = _find_op_blocks(xml)
+
     # ── options ──────────────────────────────────────────────────────────────
-    for i, (op_num, guid, start, end) in enumerate(op_blocks):
-        if i >= len(pptx_opts):
-            break
+    for i in range(min(len(op_blocks), len(pptx_opts))):
+        # Read the position inside the loop: earlier rewrites move later blocks.
+        _, _, start, end = op_blocks[i]
         new_text  = pptx_opts[i]
         old_block = xml[start:end]
         new_block = _rewrite_option_block(old_block, new_text)
