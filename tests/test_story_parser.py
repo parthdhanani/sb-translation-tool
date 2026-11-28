@@ -1,4 +1,5 @@
 """Storyline .story parsing, write-back, and the unpacked-size guard."""
+import xml.etree.ElementTree as ET
 import zipfile
 
 import pytest
@@ -76,3 +77,66 @@ def test_zip_bomb_guard_allows_at_limit(story_path, monkeypatch):
 
 def test_default_limit_is_1_gib():
     assert sp.MAX_UNPACKED_B == 1024 ** 3
+
+
+@pytest.mark.parametrize("text", [
+    "Salt & pepper", "x < 5 > y", 'Say "hello"', "l'eau", "C:\\new\\1 folder",
+    "&amp; written literally", "नमस्ते مرحبا",
+])
+def test_special_characters_keep_rich_text_valid(story_path, tmp_path, text):
+    pptx_q = {"id": 1, "stem": f"{text} stem?", "options": [f"{text} {i}" for i in (1, 2, 3)]}
+    out = tmp_path / "out.story"
+    sp.apply_story_mappings(str(story_path), [pptx_q],
+                            [{"story_slide_file": SLIDE, "pptx_id": 1}], str(out))
+    root = ET.fromstring(zipfile.ZipFile(out).read(SLIDE))
+    spans = []
+    for el in root.iter("text"):
+        inner = ET.fromstring(el.text)  # raises if the rich text is broken
+        spans += [s.get("Text") for s in inner.iter("Span")]
+    assert sorted(spans) == sorted([pptx_q["stem"], *pptx_q["options"]])
+    assert sorted(p.text for p in root.iter("plain")) == sorted(spans)
+    read = sp.get_story_questions(str(out))[0]
+    assert read["stem"] == pptx_q["stem"]
+    assert [o["text"] for o in read["options"]] == pptx_q["options"]
+
+
+def test_soft_returns_do_not_break_xml(story_path, tmp_path):
+    pptx_q = {"id": 1, "stem": "first\x0bsecond?", "options": ["a\x01b", "two", "three"]}
+    out = tmp_path / "out.story"
+    sp.apply_story_mappings(str(story_path), [pptx_q],
+                            [{"story_slide_file": SLIDE, "pptx_id": 1}], str(out))
+    ET.fromstring(zipfile.ZipFile(out).read(SLIDE))
+
+
+def test_extra_copy_of_an_option_is_translated_too(story_path, tmp_path):
+    with zipfile.ZipFile(story_path) as z:
+        entries = {n: z.read(n) for n in z.namelist()}
+    xml = entries[SLIDE].decode()
+    # An untagged shape before the options that repeats option 2.
+    extra = (f'<sp g="dddddddd-0000-0000-0000-000000000001" typeName="{OPTS_EN[1]}"><textBox>'
+             f'<text>&lt;Document&gt;&lt;Block&gt;&lt;Span Text="{OPTS_EN[1]}"/&gt;&lt;/Block&gt;&lt;/Document&gt;</text>'
+             f'<plain>{OPTS_EN[1]}</plain></textBox></sp>')
+    entries[SLIDE] = xml.replace("<pic ", extra + "<pic ", 1).encode()
+    src = tmp_path / "dup.story"
+    with zipfile.ZipFile(src, "w") as z:
+        for n, b in entries.items():
+            z.writestr(n, b)
+    pptx_q = {"id": 1, "stem": STEM_ES, "options": OPTS_ES}
+    out = tmp_path / "out.story"
+    sp.apply_story_mappings(str(src), [pptx_q],
+                            [{"story_slide_file": SLIDE, "pptx_id": 1}], str(out))
+    result = zipfile.ZipFile(out).read(SLIDE).decode()
+    assert f"<plain>{OPTS_EN[1]}</plain>" not in result
+    assert f'Text="{OPTS_EN[1]}"' not in result
+    assert result.count(f"<plain>{OPTS_ES[1]}</plain>") == 2
+    assert f"<plain>{STEM_ES}</plain>" in result
+
+
+def test_longer_translations_replace_every_option(story_path, tmp_path):
+    pptx_q = {"id": 1, "stem": STEM_ES, "options": [f"{o} " + "muy largo " * 30 + o for o in OPTS_ES]}
+    out = tmp_path / "out.story"
+    sp.apply_story_mappings(str(story_path), [pptx_q],
+                            [{"story_slide_file": SLIDE, "pptx_id": 1}], str(out))
+    read = sp.get_story_questions(str(out))[0]
+    assert [o["text"] for o in read["options"]] == pptx_q["options"]
+    assert read["stem"] == STEM_ES
